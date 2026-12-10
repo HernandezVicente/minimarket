@@ -1,0 +1,158 @@
+# Nombre que aparecerá en la pestaña "Actions" de tu repositorio en GitHub
+name: CI/CD Pipeline - Tarea 2 (test -> build -> publish)
+
+# 1. DISPARADORES: ¿Cuándo se ejecuta este workflow?
+on:
+  # Se ejecuta al hacer push (o merge) en las ramas principales de trabajo
+  push:
+    branches:
+      - main
+      - develop
+  # También se ejecuta al abrir o actualizar un Pull Request hacia esas ramas
+  pull_request:
+    branches:
+      - main
+      - develop
+
+# Variables reutilizables en todo el archivo
+env:
+  # Nombre de la imagen en GitHub Container Registry (GHCR) en minúsculas
+  # Ejemplo final: ghcr.io/tu-usuario/tarea2-apellido1-apellido2
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
+
+# 2. JOBS: Deben ejecutarse estrictamente en el orden test -> build -> publish
+jobs:
+  # ============================================================================
+  # JOB 1: test -> Ejecuta las pruebas unitarias/de integración con Maven y Java 21
+  # ============================================================================
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      # Descarga el código del repositorio en la máquina virtual de GitHub
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Instala Java 21 (Temurin) y cachea dependencias de Maven para ir más rápido
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: "maven"
+
+      # Ejecuta los tests de Spring Boot con Maven.
+      # Si algún test falla, este job marca error y detiene "build" y "publish".
+      - name: Run Maven tests
+        run: ./mvnw test
+
+  # ============================================================================
+  # JOB 2: build -> Solo corre si "test" pasó; genera el JAR y construye la imagen Docker
+  # ============================================================================
+  build:
+    # Obliga a esperar que el job "test" termine correctamente
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Configura Java 21 y Maven (por si se necesita compilar/empaquetar el JAR aquí o en el Dockerfile)
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: "maven"
+
+      # Genera el archivo .jar empaquetado con Maven (sin ejecutar tests de nuevo, o con package)
+      - name: Package JAR with Maven
+        run: ./mvnw package -DskipTests
+
+      # Sube el .jar generado como artifact por si quieres inspeccionarlo o reutilizarlo
+      - name: Upload JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: target/*.jar
+
+      # Prepara el motor de Docker Buildx (estándar moderno para construir imágenes)
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Construye la imagen Docker usando el Dockerfile del repositorio.
+      # Nota: compras.csv NO debe copiarse en el Dockerfile (debe ir en .dockerignore y montarse por volumen).
+      # "load" deja la imagen disponible en el daemon Docker del runner para guardarla como artifact.
+      - name: Build Docker image
+        run: docker build -t ${{ env.IMAGE_NAME }}:local-build .
+
+      # Guarda la imagen Docker construida en un archivo .tar y la sube como artifact
+      # para que el job "publish" la publique exactamente tal como se construyó aquí.
+      - name: Save and upload Docker image artifact
+        run: |
+          mkdir -p docker-image
+          docker save ${{ env.IMAGE_NAME }}:local-build -o docker-image/image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-image-tar
+          path: docker-image/image.tar
+
+  # ============================================================================
+  # JOB 3: publish -> Solo corre si "build" pasó Y es un push directo a "main"
+  # ============================================================================
+  publish:
+    # Debe esperar a que "build" termine en verde
+    needs: build
+
+    # Condición obligatoria: solo en push a main (no en develop ni en Pull Requests)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    # Permisos necesarios para subir paquetes (imágenes) a GHCR sin usar contraseñas en texto plano
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      # Descarga el código para obtener el SHA del commit actual
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Descarga el archivo .tar con la imagen Docker construida en el job "build"
+      - name: Download Docker image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image-tar
+          path: docker-image/
+
+      # Carga la imagen desde el .tar al Docker local de este runner
+      - name: Load Docker image
+        run: docker load -i docker-image/image.tar
+
+      # Inicia sesión en GHCR usando el token automático y seguro de GitHub Actions
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Genera los tags obligatorios: "latest" y el SHA corto de 7 caracteres del commit
+      - name: Tag and push image to GHCR (latest + 7-char SHA)
+        run: |
+          # Corta el SHA completo del commit a exactamente 7 caracteres
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          # Convierte el nombre de la imagen a minúsculas (requisito de GHCR)
+          LOWER_IMAGE=$(echo "${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
+
+          echo "Publicando tags: latest y $SHORT_SHA en $LOWER_IMAGE"
+
+          # Asigna ambos tags a la imagen cargada
+          docker tag ${{ env.IMAGE_NAME }}:local-build "$LOWER_IMAGE:latest"
+          docker tag ${{ env.IMAGE_NAME }}:local-build "$LOWER_IMAGE:$SHORT_SHA"
+
+          # Sube ambos tags a GHCR
+          docker push "$LOWER_IMAGE:latest"
+          docker push "$LOWER_IMAGE:$SHORT_SHA"
